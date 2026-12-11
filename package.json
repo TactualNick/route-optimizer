@@ -1,0 +1,11 @@
+{
+  "name": "route-optimizer",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Find the fastest order to visit a list of addresses, with walking/driving modes and arrival-time targets.",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/*.test.js"
+  }
+}

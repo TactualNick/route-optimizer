@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Route Optimizer</title>
+  <meta name="description" content="Enter addresses in any order and get the fastest route between them." />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='8' cy='24' r='5' fill='%232563eb'/><circle cx='24' cy='8' r='5' fill='%2316a34a'/><path d='M8 24 C 8 12, 24 20, 24 8' stroke='%23334155' stroke-width='2.5' fill='none'/></svg>" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+        integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
+  <link rel="stylesheet" href="css/styles.css" />
+</head>
+<body>
+  <main class="layout">
+    <section class="panel" aria-label="Route planner">
+      <header class="panel-header">
+        <h1>Route Optimizer</h1>
+        <p class="subtitle">Add stops in any order. We'll find the fastest way to visit them all.</p>
+      </header>
+
+      <div class="controls">
+        <div class="segmented" id="travelMode" role="radiogroup" aria-label="Travel mode">
+          <button type="button" role="radio" data-mode="driving" aria-checked="true">🚗 Driving</button>
+          <button type="button" role="radio" data-mode="walking" aria-checked="false">🚶 Walking</button>
+        </div>
+
+        <div class="finish">
+          <span class="finish-caption" id="finishCaption">Finish</span>
+          <div class="segmented compact" id="endMode" role="radiogroup" aria-labelledby="finishCaption">
+            <button type="button" role="radio" data-end="anywhere" title="End wherever the fastest route ends">Anywhere</button>
+            <button type="button" role="radio" data-end="start" title="Round trip: come back to the starting address">Round trip</button>
+            <button type="button" role="radio" data-end="address" title="End at a final destination you choose">At address</button>
+          </div>
+        </div>
+
+        <div class="options">
+          <label class="inline-num" title="Used for any stop whose own minutes field is left blank">
+            Default minutes per stop
+            <input type="number" id="serviceMin" min="0" max="600" step="1" value="0" />
+          </label>
+        </div>
+      </div>
+
+      <ol id="stops" class="stops" aria-label="Stops"></ol>
+      <ol id="endRow" class="stops end-row" aria-label="Final destination" hidden></ol>
+
+      <div class="row-actions">
+        <button type="button" id="addStop" class="ghost">+ Add stop</button>
+        <button type="button" id="bulkToggle" class="ghost">Paste a list</button>
+        <button type="button" id="clearAll" class="ghost danger">Clear</button>
+      </div>
+
+      <div id="bulk" class="bulk" hidden>
+        <textarea id="bulkText" rows="6" placeholder="One address per line"></textarea>
+        <button type="button" id="bulkAdd">Add these stops</button>
+      </div>
+
+      <p class="hint">Tip: click the map to drop a stop. Set a time on a stop if you need to be there at that time; you'll wait if you're early. Each stop can have its own minutes; blank uses the default.</p>
+
+      <button type="button" id="optimize" class="primary">Find best route</button>
+      <div id="status" class="status" role="status" aria-live="polite"></div>
+
+      <section id="results" class="results" hidden aria-label="Optimized route">
+        <div id="summary" class="summary"></div>
+        <ol id="itinerary" class="itinerary"></ol>
+        <div class="row-actions">
+          <button type="button" id="shareRoute" class="ghost">🔗 Share link</button>
+          <button type="button" id="copyRoute" class="ghost">Copy itinerary</button>
+          <a id="gmaps" class="ghost button-link" target="_blank" rel="noopener">Open in Google Maps</a>
+        </div>
+        <div id="sharePanel" class="share-panel" hidden>
+          <label for="shareLink">Anyone with this link can see this route and its addresses:</label>
+          <input type="text" id="shareLink" readonly />
+        </div>
+      </section>
+
+      <footer class="credits">
+        Geocoding © <a href="https://nominatim.org" target="_blank" rel="noopener">Nominatim</a>,
+        routing by <a href="https://routing.openstreetmap.de" target="_blank" rel="noopener">FOSSGIS OSRM</a>,
+        map data © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors.
+      </footer>
+    </section>
+
+    <section class="map-wrap" aria-label="Map">
+      <div id="map"></div>
+    </section>
+  </main>
+
+  <template id="stopTemplate">
+    <li class="stop">
+      <span class="badge"></span>
+      <div class="stop-fields">
+        <input type="text" class="addr" placeholder="Address, place, or lat, lng" autocomplete="off" />
+        <div class="stop-meta">
+          <label class="time-label"><span class="time-caption">Arrive at</span>
+            <input type="time" class="time" />
+          </label>
+          <label class="dwell-label" title="Minutes you'll spend at this stop. Leave blank to use the default.">
+            <input type="number" class="dwell" min="0" max="600" step="1" inputmode="numeric" />
+            <span>min here</span>
+          </label>
+          <span class="resolved"></span>
+        </div>
+      </div>
+      <button type="button" class="remove" aria-label="Remove stop">×</button>
+    </li>
+  </template>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+          integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
