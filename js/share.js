@@ -2,21 +2,23 @@
 // URL fragment (#r=…). Fragments are never sent to the web server, so nothing is stored
 // anywhere; whoever has the link can read the addresses in it.
 //
-// Payload (version 1):
-//   { v: 1, m: 'd'|'w', e: 'a'|'s'|'x', d: defaultMinutes, s: [[text, lat, lon, time, dwell], …], o: [order] }
-//   m: driving/walking. e: finish anywhere / back at start / at the last stop in s.
-//   s[0] is the start and its time is the departure time. o lists indices into s.
+// Payload (version 2):
+//   { v: 2, m: 'd'|'w', r: 0|1, t: 'HH:MM', d: defaultMinutes,
+//     s: [[text, lat, lon, time, dwell, pinned (0|1), [tags]], …], o: [order] }
+//   m: driving/walking. r: round trip. t: start time. A pinned stop keeps its index in s
+//   as its position in the route. o lists indices into s.
+// Version 1 links (fixed start, finish anywhere / back at start / at the last stop) still open.
 
-export const MAX_SHARED_STOPS = 101; // 100 stops + an explicit final destination
+export const MAX_SHARED_STOPS = 100;
+export const MAX_TAGS = 20;
+export const MAX_TAG_LENGTH = 40;
 const MAX_FRAGMENT = 200_000;
 const MAX_JSON_BYTES = 1_000_000;
 const MAX_TEXT = 500;
 
 const MODES = { d: 'driving', w: 'walking' };
-const ENDS = { a: 'anywhere', s: 'start', x: 'address' };
-const invert = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [v, k]));
-const MODE_CODES = invert(MODES);
-const END_CODES = invert(ENDS);
+const ENDS_V1 = { a: 'anywhere', s: 'start', x: 'address' };
+const MODE_CODES = Object.fromEntries(Object.entries(MODES).map(([k, v]) => [v, k]));
 const TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 // ---------- base64url ----------
@@ -76,20 +78,23 @@ const round = (x) => Math.round(x * 1e5) / 1e5; // ~1 m precision
 
 /**
  * Build the payload from a finished result.
- * stops: [{text, time, dwell, geo:{lat, lon}}], already in solver index order.
+ * stops: [{text, time, dwell, pinned, tags, geo:{lat, lon}}], already in solver index order.
  */
-export function buildPayload({ mode, endMode, defaultMinutes, departure, stops, order }) {
+export function buildPayload({ mode, roundTrip, startTime, defaultMinutes, stops, order }) {
   return {
-    v: 1,
+    v: 2,
     m: MODE_CODES[mode],
-    e: END_CODES[endMode],
+    r: roundTrip ? 1 : 0,
+    t: startTime,
     d: defaultMinutes,
-    s: stops.map((s, i) => [
+    s: stops.map((s) => [
       s.text.slice(0, MAX_TEXT),
       round(s.geo.lat),
       round(s.geo.lon),
-      i === 0 ? departure : s.time || '',
-      i === 0 ? '' : String(s.dwell ?? ''),
+      s.time || '',
+      String(s.dwell ?? ''),
+      s.pinned ? 1 : 0,
+      (s.tags ?? []).slice(0, MAX_TAGS).map((t) => t.slice(0, MAX_TAG_LENGTH)),
     ]),
     o: order,
   };
@@ -130,35 +135,74 @@ export async function decodeShare(str) {
   return validate(data);
 }
 
+const bad = (why) => {
+  throw new Error(`Invalid share link (${why})`);
+};
+
+/** Fields common to every version of a stop. */
+function checkStop(text, lat, lon, time, dwell) {
+  if (typeof text !== 'string' || !text.trim() || text.length > MAX_TEXT) bad('address');
+  if (!Number.isFinite(lat) || Math.abs(lat) > 90 || !Number.isFinite(lon) || Math.abs(lon) > 180) bad('coordinates');
+  if (typeof time !== 'string' || (time !== '' && !TIME.test(time))) bad('time');
+  if (typeof dwell !== 'string' || (dwell !== '' && !(Number(dwell) >= 0 && Number(dwell) <= 600))) bad('stop minutes');
+}
+
 function validate(p) {
-  const bad = (why) => {
-    throw new Error(`Invalid share link (${why})`);
-  };
-  if (!p || typeof p !== 'object' || p.v !== 1) bad('unknown version');
+  if (!p || typeof p !== 'object') bad('unknown version');
+  if (p.v === 1) return validateV1(p);
+  if (p.v !== 2) bad('unknown version');
   const mode = MODES[p.m] ?? bad('mode');
-  const endMode = ENDS[p.e] ?? bad('finish');
+  if (p.r !== 0 && p.r !== 1) bad('round trip');
+  if (typeof p.t !== 'string' || (p.t !== '' && !TIME.test(p.t))) bad('start time');
   const defaultMinutes = Number.isFinite(p.d) && p.d >= 0 && p.d <= 600 ? p.d : bad('minutes');
   if (!Array.isArray(p.s) || p.s.length < 2 || p.s.length > MAX_SHARED_STOPS) bad('stops');
   const stops = p.s.map((s) => {
-    if (!Array.isArray(s) || s.length !== 5) bad('stop');
-    const [text, lat, lon, time, dwell] = s;
-    if (typeof text !== 'string' || !text.trim() || text.length > MAX_TEXT) bad('address');
-    if (!Number.isFinite(lat) || Math.abs(lat) > 90 || !Number.isFinite(lon) || Math.abs(lon) > 180) bad('coordinates');
-    if (typeof time !== 'string' || (time !== '' && !TIME.test(time))) bad('time');
-    if (typeof dwell !== 'string' || (dwell !== '' && !(Number(dwell) >= 0 && Number(dwell) <= 600))) bad('stop minutes');
-    return { text, time, dwell, geo: { lat, lon, label: text } };
+    if (!Array.isArray(s) || s.length !== 7) bad('stop');
+    const [text, lat, lon, time, dwell, pinned, tags] = s;
+    checkStop(text, lat, lon, time, dwell);
+    if (pinned !== 0 && pinned !== 1) bad('pin');
+    if (!Array.isArray(tags) || tags.length > MAX_TAGS) bad('tags');
+    if (!tags.every((t) => typeof t === 'string' && t.trim() && t.length <= MAX_TAG_LENGTH)) bad('tags');
+    return { text, time, dwell, pinned: pinned === 1, tags, geo: { lat, lon, label: text } };
   });
-  const order = p.o;
-  if (!isValidOrder(order, stops.length, endMode)) bad('order');
-  return { mode, endMode, defaultMinutes, stops, order };
+  if (!isValidOrder(p.o, stops.map((s) => s.pinned))) bad('order');
+  return { mode, roundTrip: p.r === 1, startTime: p.t, defaultMinutes, stops, order: p.o };
 }
 
-/** The order must start at 0, visit every stop once, and respect the finish setting. */
-export function isValidOrder(order, n, endMode) {
-  if (!Array.isArray(order) || !order.every((i) => Number.isInteger(i) && i >= 0 && i < n)) return false;
-  if (order[0] !== 0) return false;
-  const visits = endMode === 'start' ? order.slice(0, -1) : order;
-  if (endMode === 'start' && order[order.length - 1] !== 0) return false;
-  if (endMode === 'address' && order[order.length - 1] !== n - 1) return false;
-  return visits.length === n && new Set(visits).size === n;
+/**
+ * Version 1 links had a fixed start (s[0], whose time was the departure time) and a finish
+ * setting. They map onto version 2 as: start pinned first, a final destination pinned last.
+ */
+function validateV1(p) {
+  const mode = MODES[p.m] ?? bad('mode');
+  const endMode = ENDS_V1[p.e] ?? bad('finish');
+  const defaultMinutes = Number.isFinite(p.d) && p.d >= 0 && p.d <= 600 ? p.d : bad('minutes');
+  if (!Array.isArray(p.s) || p.s.length < 2 || p.s.length > MAX_SHARED_STOPS + 1) bad('stops');
+  const stops = p.s.map((s) => {
+    if (!Array.isArray(s) || s.length !== 5) bad('stop');
+    const [text, lat, lon, time, dwell] = s;
+    checkStop(text, lat, lon, time, dwell);
+    return { text, time, dwell, pinned: false, tags: [], geo: { lat, lon, label: text } };
+  });
+  const n = stops.length;
+  let order = p.o;
+  if (!Array.isArray(order) || !order.every((i) => Number.isInteger(i) && i >= 0 && i < n)) bad('order');
+  if (endMode === 'start') {
+    if (order[order.length - 1] !== 0) bad('order');
+    order = order.slice(0, -1);
+  }
+  const startTime = stops[0].time;
+  stops[0] = { ...stops[0], time: '', dwell: '0', pinned: true }; // nothing was spent at a v1 start
+  if (endMode === 'address') stops[n - 1].pinned = true;
+  if (!isValidOrder(order, stops.map((s) => s.pinned))) bad('order');
+  return { mode, roundTrip: endMode === 'start', startTime, defaultMinutes, stops, order };
+}
+
+/** The order must visit every stop once and keep each pinned stop at its own index. */
+export function isValidOrder(order, pinned) {
+  const n = pinned.length;
+  if (!Array.isArray(order) || order.length !== n) return false;
+  if (!order.every((i) => Number.isInteger(i) && i >= 0 && i < n)) return false;
+  if (new Set(order).size !== n) return false;
+  return pinned.every((p, i) => !p || order[i] === i);
 }
