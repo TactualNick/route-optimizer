@@ -8,6 +8,8 @@
   --accent-soft: #dbeafe;
   --start: #16a34a;
   --end: #dc2626;
+  --pinned: #7c3aed;
+  --pinned-soft: #ede9fe;
   --warn: #b45309;
   --warn-soft: #fef3c7;
   --bad: #b91c1c;
@@ -93,11 +95,6 @@ button:disabled { opacity: 0.55; cursor: progress; }
   justify-content: center;
   border-radius: 8px;
 }
-.segmented.compact button { padding: 5px 6px; font-size: 0.86rem; white-space: nowrap; }
-.finish { display: flex; align-items: center; gap: 10px; font-size: 0.9rem; }
-.finish .segmented { flex: 1; }
-.end-row[hidden] { display: none; }
-.end-row .remove { visibility: hidden; }
 .segmented button[aria-checked="true"] {
   background: #fff;
   box-shadow: 0 1px 3px rgb(0 0 0 / 0.12);
@@ -108,7 +105,8 @@ button:disabled { opacity: 0.55; cursor: progress; }
 .options { display: flex; flex-wrap: wrap; gap: 8px 16px; font-size: 0.9rem; align-items: center; }
 .check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
 .inline-num { display: inline-flex; align-items: center; gap: 6px; }
-.inline-num input { width: 64px; }
+.inline-num input[type="number"] { width: 64px; }
+.check input { margin: 0; }
 
 input[type="text"], input[type="number"], input[type="time"], textarea {
   font: inherit;
@@ -139,8 +137,34 @@ input[type="text"], input[type="number"], input[type="time"], textarea {
   font-size: 0.78rem; font-weight: 700;
   margin-top: 4px;
 }
-.stop.is-start .badge { background: var(--start); }
-.stop.is-end .badge { background: var(--end); }
+.handle {
+  border: none; padding: 0; justify-content: center;
+  cursor: grab; touch-action: none; user-select: none;
+}
+.handle:hover { background: #334155; }
+.stop.is-pinned .badge { background: var(--pinned); }
+.stop.is-pinned { border-color: #c4b5fd; }
+.stop.dragging { opacity: 0.7; box-shadow: 0 4px 14px rgb(0 0 0 / 0.15); background: #fff; }
+.stop.dragging .handle { cursor: grabbing; }
+.row-tools { display: flex; flex-direction: column; align-items: center; gap: 2px; }
+.pin {
+  border: none; background: transparent; padding: 3px 4px; font-size: 0.85rem;
+  filter: grayscale(1); opacity: 0.45;
+}
+.pin:hover { background: transparent; opacity: 0.8; }
+.pin[aria-pressed="true"] { filter: none; opacity: 1; background: var(--pinned-soft); }
+.tags { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.tag {
+  display: inline-flex; align-items: center; gap: 2px;
+  background: #f1f5f9; color: #334155; border: 1px solid var(--border);
+  border-radius: 999px; padding: 0 3px 0 8px; font-size: 0.75rem; line-height: 1.6;
+}
+.tag-x {
+  border: none; background: transparent; padding: 0 3px; font-size: 0.85rem; line-height: 1; color: var(--muted);
+}
+.tag-x:hover { background: transparent; color: var(--bad); }
+.tag-input { width: 76px; padding: 2px 6px !important; font-size: 0.78rem !important; border-style: dashed !important; }
+.tag-input[hidden] { display: none; }
 .stop-fields { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .addr { width: 100%; }
 .stop-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 0.82rem; color: var(--muted); }
@@ -189,6 +213,10 @@ input[type="text"], input[type="number"], input[type="time"], textarea {
 .it-stop.is-start .badge { background: var(--start); }
 .it-stop.is-end .badge { background: var(--end); }
 .it-name { font-weight: 600; word-break: break-word; }
+.pin-mark { font-size: 0.75rem; }
+.it-tags, .popup-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
+.it-tags .tag, .popup-tags .tag { padding: 0 8px; }
+.popup-tags { margin: 4px 0; }
 .it-sub { font-size: 0.82rem; color: var(--muted); display: flex; flex-wrap: wrap; gap: 4px 8px; margin-top: 2px; align-items: center; }
 .pill { border-radius: 999px; padding: 1px 8px; font-size: 0.75rem; font-weight: 600; }
 .pill.ok { background: var(--ok-soft); color: var(--ok); }
@@ -218,6 +246,7 @@ input[type="text"], input[type="number"], input[type="time"], textarea {
 .num-marker.start { background: var(--start); }
 .num-marker.end { background: var(--end); }
 .num-marker.pending { background: #94a3b8; }
+.num-marker.pinned { background: var(--pinned); }
 
 @media (max-width: 800px) {
   .layout { grid-template-columns: 1fr; grid-template-rows: 45vh auto; height: auto; }

@@ -24,16 +24,15 @@
           <button type="button" role="radio" data-mode="walking" aria-checked="false">🚶 Walking</button>
         </div>
 
-        <div class="finish">
-          <span class="finish-caption" id="finishCaption">Finish</span>
-          <div class="segmented compact" id="endMode" role="radiogroup" aria-labelledby="finishCaption">
-            <button type="button" role="radio" data-end="anywhere" title="End wherever the fastest route ends">Anywhere</button>
-            <button type="button" role="radio" data-end="start" title="Round trip: come back to the starting address">Round trip</button>
-            <button type="button" role="radio" data-end="address" title="End at a final destination you choose">At address</button>
-          </div>
-        </div>
-
         <div class="options">
+          <label class="inline-num" title="When the route starts at its first stop. Leave blank to start now.">
+            Start at
+            <input type="time" id="startTime" />
+          </label>
+          <label class="check" title="Come back to the first stop at the end">
+            <input type="checkbox" id="roundTrip" />
+            Round trip
+          </label>
           <label class="inline-num" title="Used for any stop whose own minutes field is left blank">
             Default minutes per stop
             <input type="number" id="serviceMin" min="0" max="600" step="1" value="0" />
@@ -42,7 +41,7 @@
       </div>
 
       <ol id="stops" class="stops" aria-label="Stops"></ol>
-      <ol id="endRow" class="stops end-row" aria-label="Final destination" hidden></ol>
+      <datalist id="tagSuggestions"></datalist>
 
       <div class="row-actions">
         <button type="button" id="addStop" class="ghost">+ Add stop</button>
@@ -55,7 +54,7 @@
         <button type="button" id="bulkAdd">Add these stops</button>
       </div>
 
-      <p class="hint">Tip: click the map to drop a stop. Set a time on a stop if you need to be there at that time; you'll wait if you're early. Each stop can have its own minutes; blank uses the default.</p>
+      <p class="hint">Drag a stop's letter (or focus it and use ↑ ↓) to move it. Pin 📌 a stop to keep it at that place in the route: pin the top one to start there, the bottom one to finish there. Unpinned stops are put in the fastest order. Set “Be there at” if you need to be somewhere at a time; you'll wait if you're early. Blank minutes use the default. Click the map to drop a stop.</p>
 
       <button type="button" id="optimize" class="primary">Find best route</button>
       <div id="status" class="status" role="status" aria-live="polite"></div>
@@ -88,21 +87,25 @@
 
   <template id="stopTemplate">
     <li class="stop">
-      <span class="badge"></span>
+      <button type="button" class="badge handle"></button>
       <div class="stop-fields">
         <input type="text" class="addr" placeholder="Address, place, or lat, lng" autocomplete="off" />
         <div class="stop-meta">
-          <label class="time-label"><span class="time-caption">Arrive at</span>
-            <input type="time" class="time" />
+          <label class="time-label">Be there at
+            <input type="time" class="time" title="Optional: be at this stop at this time (you will wait if early)" />
           </label>
           <label class="dwell-label" title="Minutes you'll spend at this stop. Leave blank to use the default.">
             <input type="number" class="dwell" min="0" max="600" step="1" inputmode="numeric" />
             <span>min here</span>
           </label>
+          <span class="tags"><input type="text" class="tag-input" placeholder="+ tag" list="tagSuggestions" maxlength="40" autocomplete="off" /></span>
           <span class="resolved"></span>
         </div>
       </div>
-      <button type="button" class="remove" aria-label="Remove stop">×</button>
+      <div class="row-tools">
+        <button type="button" class="remove" aria-label="Remove stop">×</button>
+        <button type="button" class="pin" aria-pressed="false">📌</button>
+      </div>
     </li>
   </template>
 

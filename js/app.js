@@ -1,52 +1,71 @@
 import { optimizeRoute, simulate } from './solver.js';
 import { geocode, reverseGeocode, fetchMatrix, fetchRoute, MAX_STOPS } from './services.js';
-import { buildPayload, encodeShare, decodeShare, isValidOrder } from './share.js';
+import { buildPayload, encodeShare, decodeShare, isValidOrder, MAX_TAGS, MAX_TAG_LENGTH } from './share.js';
 
 // ---------- state ----------
+//
+// The list order matters only for pinned stops: a pinned stop keeps its place in the
+// list (counting filled rows only) as its position in the route. Everything else is free.
 
 const STORE_KEY = 'route-optimizer.state.v1';
 let nextId = 1;
-const newStop = (text = '', geo = null) => ({ id: nextId++, text, time: '', dwell: '', geo, error: null });
+const newStop = (text = '', geo = null) => ({ id: nextId++, text, time: '', dwell: '', pinned: false, tags: [], geo, error: null });
 
-const END_MODES = ['anywhere', 'start', 'address'];
-const restoreStop = (x) => ({ ...newStop(x?.text || '', x?.geo || null), time: x?.time || '', dwell: x?.dwell ?? '' });
-const storeStop = ({ text, time, dwell, geo }) => ({ text, time, dwell, geo });
+const restoreStop = (x) => ({
+  ...newStop(typeof x?.text === 'string' ? x.text : '', x?.geo || null),
+  time: x?.time || '',
+  dwell: x?.dwell ?? '',
+  pinned: !!x?.pinned,
+  tags: cleanTags(Array.isArray(x?.tags) ? x.tags : []),
+});
+const storeStop = ({ text, time, dwell, pinned, tags, geo }) => ({ text, time, dwell, pinned, tags, geo });
+
+/** Tags: trimmed, single-spaced, at most MAX_TAG_LENGTH characters, no case-insensitive repeats. */
+function cleanTags(list) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of list) {
+    if (typeof raw !== 'string') continue;
+    const t = raw.replace(/\s+/g, ' ').trim().slice(0, MAX_TAG_LENGTH);
+    if (!t || seen.has(t.toLowerCase())) continue;
+    seen.add(t.toLowerCase());
+    out.push(t);
+  }
+  return out.slice(0, MAX_TAGS);
+}
 
 function loadState() {
   try {
     const s = JSON.parse(localStorage.getItem(STORE_KEY));
-    if (s && Array.isArray(s.stops) && s.stops.length) {
-      s.stops = s.stops.map(restoreStop);
-      if (!END_MODES.includes(s.endMode)) {
-        // older saves: "return to start" / "finish at last stop" checkboxes
-        if (s.roundTrip) s.endMode = 'start';
-        else if (s.fixedEnd && s.stops.length > 1) {
-          s.endMode = 'address';
-          s.endStop = s.stops.pop();
-        } else s.endMode = 'anywhere';
-      }
-      s.endStop = s.endStop?.id ? s.endStop : restoreStop(s.endStop);
-      delete s.roundTrip;
-      delete s.fixedEnd;
-      return s;
+    if (!s || !Array.isArray(s.stops) || !s.stops.length) return null;
+    const stops = s.stops.map(restoreStop);
+    if (s.v === 2) {
+      return { mode: s.mode, roundTrip: !!s.roundTrip, startTime: s.startTime || '', serviceMin: s.serviceMin || 0, stops };
     }
+    // Saves from before pinning: the first row was a fixed start whose time was the
+    // departure time, and a finish setting chose open / round trip / final destination.
+    const startTime = stops[0].time;
+    Object.assign(stops[0], { time: '', pinned: true, dwell: stops[0].dwell === '' ? '0' : stops[0].dwell });
+    const endMode = s.endMode ?? (s.roundTrip ? 'start' : s.fixedEnd ? 'last' : 'anywhere');
+    if (endMode === 'address' && s.endStop?.text?.trim()) stops.push({ ...restoreStop(s.endStop), pinned: true });
+    if (endMode === 'last' && stops.length > 1) stops[stops.length - 1].pinned = true;
+    return { mode: s.mode, roundTrip: endMode === 'start', startTime, serviceMin: s.serviceMin || 0, stops };
   } catch {
-    /* ignore corrupt state */
+    return null; // ignore corrupt state
   }
-  return null;
 }
 
 const state = loadState() || {
   mode: 'driving',
-  endMode: 'anywhere', // 'anywhere' | 'start' (round trip) | 'address' (endStop)
-  endStop: newStop(),
+  roundTrip: false,
+  startTime: '', // blank = now
   serviceMin: 0,
   stops: [newStop(), newStop(), newStop()],
 };
 
 function save() {
-  const { mode, endMode, endStop, serviceMin, stops } = state;
-  const data = { mode, endMode, endStop: storeStop(endStop), serviceMin, stops: stops.map(storeStop) };
+  const { mode, roundTrip, startTime, serviceMin, stops } = state;
+  const data = { v: 2, mode, roundTrip, startTime, serviceMin, stops: stops.map(storeStop) };
   try {
     localStorage.setItem(STORE_KEY, JSON.stringify(data));
   } catch {
@@ -58,7 +77,6 @@ function save() {
 
 const $ = (sel) => document.querySelector(sel);
 const stopsEl = $('#stops');
-const endRowEl = $('#endRow');
 const template = $('#stopTemplate');
 const statusEl = $('#status');
 const optimizeBtn = $('#optimize');
@@ -87,56 +105,118 @@ function fmtDuration(sec) {
 }
 const fmtClock = (d) => d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 const escapeHtml = (s) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const tagChips = (tags) => tags.map((t) => `<span class="tag">${escapeHtml(t)}</span>`).join('');
 
 // ---------- stop list ----------
 
-function roleOf(stop) {
-  if (stop === state.endStop) return 'end';
-  return stop === state.stops[0] ? 'start' : 'mid';
-}
-
-const hasEndAddress = () => state.endMode === 'address';
-
-/** Input rows are unordered, so they get letters (A, B, …); numbers are reserved for the optimized order. */
+/** Letters for free rows (A, B, …); numbers are reserved for route positions. */
 function letter(i) {
   let s = '';
   for (let n = i; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s;
   return s;
 }
 
-function renderStops() {
-  stopsEl.replaceChildren(...state.stops.map((stop, i) => stopRow(stop, i)));
-  endRowEl.replaceChildren(stopRow(state.endStop, 0));
-  endRowEl.hidden = !hasEndAddress();
+/**
+ * Badge for every row: a pinned row shows the route position it holds (its place among
+ * the filled rows), a free row a letter.
+ */
+function rowLabels() {
+  let filled = 0;
+  let free = 0;
+  return state.stops.map((s) => {
+    const position = filled + 1;
+    if (s.text.trim()) filled++;
+    if (s.pinned) return { label: String(position), position };
+    free++;
+    return { label: letter(free), position };
+  });
 }
 
-function stopRow(stop, i) {
+function renderStops() {
+  stopsEl.replaceChildren(...state.stops.map((stop) => stopRow(stop)));
+  renderBadges();
+  renderTagSuggestions();
+}
+
+function stopRow(stop) {
   const li = template.content.firstElementChild.cloneNode(true);
-  const role = roleOf(stop);
   li.dataset.id = stop.id;
-  li.classList.toggle('is-start', role === 'start');
-  li.classList.toggle('is-end', role === 'end');
-  li.querySelector('.badge').textContent = role === 'start' ? 'S' : role === 'end' ? 'E' : letter(i);
-  const addr = li.querySelector('.addr');
-  addr.value = stop.text;
-  addr.placeholder = role === 'start' ? 'Starting address' : role === 'end' ? 'Final destination' : 'Address, place, or lat, lng';
-  addr.setAttribute('aria-label', role === 'start' ? 'Starting address' : role === 'end' ? 'Final destination' : `Stop ${letter(i)} address`);
-  li.querySelector('.time-caption').textContent = role === 'start' ? 'Leave at' : 'Be there at';
-  const time = li.querySelector('.time');
-  time.value = stop.time;
-  time.title = role === 'start' ? 'Departure time (defaults to now)' : 'Optional: be at this stop at this time (you will wait if early)';
-  li.querySelector('.dwell-label').hidden = role === 'start';
+  li.querySelector('.addr').value = stop.text;
+  li.querySelector('.time').value = stop.time;
   const dwell = li.querySelector('.dwell');
   dwell.value = stop.dwell;
   dwell.placeholder = String(state.serviceMin);
-  dwell.setAttribute('aria-label', role === 'end' ? 'Minutes at final destination' : `Minutes at stop ${letter(i)}`);
-  li.querySelector('.remove').tabIndex = role === 'end' ? -1 : 0;
+  renderTags(stop, li);
   updateRow(stop, li);
   return li;
 }
 
+/** Badges, pin buttons and labels depend on the whole list, so they are refreshed together. */
+function renderBadges() {
+  const labels = rowLabels();
+  const filled = state.stops.filter((s) => s.text.trim()).length;
+  state.stops.forEach((stop, i) => {
+    const li = rowFor(stop);
+    if (!li) return;
+    const { label, position } = labels[i];
+    const name = `stop ${label}`;
+    li.classList.toggle('is-pinned', stop.pinned);
+    const handle = li.querySelector('.handle');
+    handle.textContent = label;
+    handle.setAttribute('aria-label', `Move ${name}. Use the up and down arrow keys.`);
+    handle.title = 'Drag to move (or use ↑ ↓)';
+    li.querySelector('.addr').setAttribute('aria-label', `${name[0].toUpperCase()}${name.slice(1)} address`);
+    li.querySelector('.dwell').setAttribute('aria-label', `Minutes at ${name}`);
+    li.querySelector('.time').setAttribute('aria-label', `Be at ${name} at`);
+    li.querySelector('.tag-input').setAttribute('aria-label', `Add a tag to ${name}`);
+    const where = position === 1 ? 'first' : position === filled && filled > 1 && stop.text.trim() ? `${ordinal(position)} (last)` : ordinal(position);
+    const pin = li.querySelector('.pin');
+    pin.setAttribute('aria-pressed', String(stop.pinned));
+    pin.title = stop.pinned ? `Pinned: always visited ${where}. Click to unpin.` : `Pin: always visit this stop ${where}, where it is in the list`;
+    pin.setAttribute('aria-label', pin.title);
+  });
+}
+
+function ordinal(n) {
+  const s = ['th', 'st', 'nd', 'rd'];
+  const v = n % 100;
+  return n + (s[(v - 20) % 10] || s[v] || s[0]);
+}
+
+function renderTags(stop, li = rowFor(stop)) {
+  if (!li) return;
+  const box = li.querySelector('.tags');
+  const input = box.querySelector('.tag-input');
+  const chips = stop.tags.map((t) => {
+    const chip = document.createElement('span');
+    chip.className = 'tag';
+    chip.textContent = t;
+    const x = document.createElement('button');
+    x.type = 'button';
+    x.className = 'tag-x';
+    x.dataset.tag = t;
+    x.textContent = '×';
+    x.setAttribute('aria-label', `Remove tag ${t}`);
+    chip.append(x);
+    return chip;
+  });
+  box.replaceChildren(...chips, input);
+  input.hidden = stop.tags.length >= MAX_TAGS;
+}
+
+function renderTagSuggestions() {
+  const all = cleanTags(state.stops.flatMap((s) => s.tags)).sort((a, b) => a.localeCompare(b));
+  $('#tagSuggestions').replaceChildren(
+    ...all.map((t) => {
+      const o = document.createElement('option');
+      o.value = t;
+      return o;
+    }),
+  );
+}
+
 function rowFor(stop) {
-  return document.querySelector(`li.stop[data-id="${stop.id}"]`);
+  return stopsEl.querySelector(`li.stop[data-id="${stop.id}"]`);
 }
 
 function updateRow(stop, li = rowFor(stop)) {
@@ -148,7 +228,7 @@ function updateRow(stop, li = rowFor(stop)) {
 }
 
 function stopById(id) {
-  return [...state.stops, state.endStop].find((s) => s.id === Number(id));
+  return state.stops.find((s) => s.id === Number(id));
 }
 
 let stale = false;
@@ -159,21 +239,39 @@ function markStale() {
   setStatus('Stops or settings changed. Press “Find best route” to update.');
 }
 
+/** Pinned rows at the bottom of the list (e.g. a final destination) stay at the bottom. */
+function insertionIndex() {
+  let i = state.stops.length;
+  while (i > 0 && state.stops[i - 1].pinned) i--;
+  return i === 0 ? state.stops.length : i;
+}
+
 function addStop(text = '', geo = null, focus = true) {
-  const stop = newStop(text, geo);
-  // reuse a trailing empty row instead of adding another one
-  const last = state.stops[state.stops.length - 1];
-  if (text && last && !last.text.trim()) state.stops[state.stops.length - 1] = { ...stop, time: last.time };
-  else state.stops.push(stop);
+  let stop = newStop(text, geo);
+  const at = insertionIndex();
+  const prev = state.stops[at - 1];
+  // reuse an empty row just above instead of adding another one
+  if (text && prev && !prev.text.trim() && !prev.pinned) {
+    stop = { ...stop, time: prev.time, dwell: prev.dwell, tags: prev.tags };
+    state.stops[at - 1] = stop;
+  } else {
+    state.stops.splice(at, 0, stop);
+  }
   save();
   renderStops();
   drawPendingMarkers();
-  const added = state.stops[state.stops.length - 1];
-  if (focus) rowFor(added)?.querySelector('.addr').focus();
+  if (focus) rowFor(stop)?.querySelector('.addr').focus();
   markStale();
 }
 
-function onRowInput(e) {
+function listChanged() {
+  save();
+  renderStops();
+  drawPendingMarkers();
+  markStale();
+}
+
+stopsEl.addEventListener('input', (e) => {
   const li = e.target.closest('li');
   const stop = li && stopById(li.dataset.id);
   if (!stop) return;
@@ -182,35 +280,128 @@ function onRowInput(e) {
     stop.geo = null;
     stop.error = null;
     updateRow(stop, li);
+    renderBadges(); // filling or emptying a row shifts the positions below it
   } else if (e.target.classList.contains('time')) {
     stop.time = e.target.value;
   } else if (e.target.classList.contains('dwell')) {
     stop.dwell = e.target.value;
+  } else {
+    return; // the tag box commits on Enter, comma or leaving the field
   }
   save();
   markStale();
-}
-stopsEl.addEventListener('input', onRowInput);
-endRowEl.addEventListener('input', onRowInput);
+});
 
 stopsEl.addEventListener('click', (e) => {
-  if (!e.target.classList.contains('remove')) return;
-  const id = Number(e.target.closest('li').dataset.id);
-  state.stops = state.stops.filter((s) => s.id !== id);
-  if (!state.stops.length) state.stops.push(newStop());
-  save();
-  renderStops();
-  drawPendingMarkers();
-  markStale();
+  const li = e.target.closest('li');
+  const stop = li && stopById(li.dataset.id);
+  if (!stop) return;
+  if (e.target.closest('.remove')) {
+    state.stops = state.stops.filter((s) => s !== stop);
+    if (!state.stops.length) state.stops.push(newStop());
+    listChanged();
+  } else if (e.target.closest('.pin')) {
+    stop.pinned = !stop.pinned;
+    save();
+    renderBadges();
+    drawPendingMarkers();
+    markStale();
+  } else if (e.target.closest('.tag-x')) {
+    setTags(stop, stop.tags.filter((t) => t !== e.target.closest('.tag-x').dataset.tag));
+    li.querySelector('.tag-input').focus();
+  }
 });
 
 stopsEl.addEventListener('keydown', (e) => {
-  if (e.key !== 'Enter' || !e.target.classList.contains('addr')) return;
+  const t = e.target;
+  if (t.classList.contains('addr') && e.key === 'Enter') {
+    e.preventDefault();
+    const next = t.closest('li').nextElementSibling?.querySelector('.addr');
+    if (next) next.focus();
+    else addStop();
+  } else if (t.classList.contains('tag-input')) {
+    const stop = stopById(t.closest('li').dataset.id);
+    if (e.key === 'Enter' || e.key === ',') {
+      e.preventDefault();
+      commitTagInput(stop, t);
+    } else if (e.key === 'Backspace' && !t.value && stop.tags.length) {
+      e.preventDefault();
+      setTags(stop, stop.tags.slice(0, -1));
+    }
+  } else if (t.classList.contains('handle') && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+    e.preventDefault();
+    const stop = stopById(t.closest('li').dataset.id);
+    const i = state.stops.indexOf(stop);
+    const j = e.key === 'ArrowUp' ? i - 1 : i + 1;
+    if (j < 0 || j >= state.stops.length) return;
+    [state.stops[i], state.stops[j]] = [state.stops[j], state.stops[i]];
+    listChanged();
+    rowFor(stop)?.querySelector('.handle').focus();
+  }
+});
+
+// a typed tag is kept when the field loses focus (pasting "a, b" adds both)
+stopsEl.addEventListener('focusout', (e) => {
+  if (!e.target.classList.contains('tag-input') || !e.target.value.trim()) return;
+  const stop = stopById(e.target.closest('li')?.dataset.id);
+  if (stop) commitTagInput(stop, e.target, false);
+});
+
+function commitTagInput(stop, input, keepFocus = true) {
+  const typed = input.value.split(',');
+  input.value = '';
+  setTags(stop, [...stop.tags, ...typed]);
+  if (keepFocus) rowFor(stop)?.querySelector('.tag-input').focus(); // re-rendering the chips drops focus
+}
+
+/** Tags don't change the route, so the plan stays current; only its labels are refreshed. */
+function setTags(stop, tags) {
+  const next = cleanTags(tags);
+  if (next.join('\n') === stop.tags.join('\n')) return;
+  stop.tags = next;
+  save();
+  renderTags(stop);
+  renderTagSuggestions();
+  if (lastResult?.stops.includes(stop)) {
+    renderResults(lastResult);
+    drawRoute(lastResult, { fit: false });
+  }
+}
+
+// ---------- drag to reorder ----------
+
+stopsEl.addEventListener('pointerdown', (e) => {
+  const handle = e.target.closest('.handle');
+  if (!handle || e.button !== 0) return;
+  const li = handle.closest('li');
+  const before = state.stops.map((s) => s.id).join();
   e.preventDefault();
-  const li = e.target.closest('li');
-  const next = li.nextElementSibling?.querySelector('.addr');
-  if (next) next.focus();
-  else addStop();
+  handle.focus();
+  // capture on the list, which is never moved, so the drag survives the row moving
+  stopsEl.setPointerCapture(e.pointerId);
+  li.classList.add('dragging');
+  const onMove = (ev) => {
+    const others = [...stopsEl.children].filter((x) => x !== li);
+    const next = others.find((x) => {
+      const r = x.getBoundingClientRect();
+      return ev.clientY < r.top + r.height / 2;
+    }) ?? null;
+    if (next !== li.nextElementSibling) stopsEl.insertBefore(li, next);
+  };
+  const onEnd = () => {
+    stopsEl.removeEventListener('pointermove', onMove);
+    stopsEl.removeEventListener('pointerup', onEnd);
+    stopsEl.removeEventListener('pointercancel', onEnd);
+    li.classList.remove('dragging');
+    const ids = [...stopsEl.children].map((x) => Number(x.dataset.id));
+    if (ids.join() === before) return;
+    state.stops = ids.map(stopById);
+    listChanged();
+    rowFor(stopById(li.dataset.id))?.querySelector('.handle').focus();
+  };
+  stopsEl.addEventListener('pointermove', onMove);
+  stopsEl.addEventListener('pointerup', onEnd);
+  stopsEl.addEventListener('pointercancel', onEnd);
 });
 
 $('#addStop').addEventListener('click', () => addStop());
@@ -224,23 +415,16 @@ $('#bulkToggle').addEventListener('click', () => {
 $('#bulkAdd').addEventListener('click', () => {
   const lines = $('#bulkText').value.split('\n').map((l) => l.trim()).filter(Boolean);
   if (!lines.length) return;
-  state.stops = state.stops.filter((s) => s.text.trim());
-  for (const l of lines) state.stops.push(newStop(l));
+  state.stops = state.stops.filter((s) => s.text.trim() || s.pinned);
+  state.stops.splice(insertionIndex(), 0, ...lines.map((l) => newStop(l)));
   $('#bulkText').value = '';
   $('#bulk').hidden = true;
-  save();
-  renderStops();
-  markStale();
-});
-
-endRowEl.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && e.target.classList.contains('addr')) e.target.blur();
+  listChanged();
 });
 
 $('#clearAll').addEventListener('click', () => {
-  if ([...state.stops, state.endStop].some((s) => s.text.trim()) && !confirm('Remove all stops?')) return;
+  if (state.stops.some((s) => s.text.trim()) && !confirm('Remove all stops?')) return;
   state.stops = [newStop(), newStop(), newStop()];
-  state.endStop = newStop();
   lastResult = null;
   $('#results').hidden = true;
   save();
@@ -252,10 +436,10 @@ $('#clearAll').addEventListener('click', () => {
 // ---------- settings ----------
 
 const modeButtons = document.querySelectorAll('#travelMode button');
-const endButtons = document.querySelectorAll('#endMode button');
 function renderSettings() {
   modeButtons.forEach((b) => b.setAttribute('aria-checked', String(b.dataset.mode === state.mode)));
-  endButtons.forEach((b) => b.setAttribute('aria-checked', String(b.dataset.end === state.endMode)));
+  $('#roundTrip').checked = state.roundTrip;
+  $('#startTime').value = state.startTime;
   $('#serviceMin').value = state.serviceMin;
 }
 modeButtons.forEach((b) =>
@@ -266,18 +450,16 @@ modeButtons.forEach((b) =>
     markStale();
   }),
 );
-endButtons.forEach((b) =>
-  b.addEventListener('click', () => {
-    if (state.endMode === b.dataset.end) return;
-    state.endMode = b.dataset.end;
-    save();
-    renderSettings();
-    renderStops();
-    drawPendingMarkers();
-    if (hasEndAddress() && !state.endStop.text.trim()) rowFor(state.endStop)?.querySelector('.addr').focus();
-    markStale();
-  }),
-);
+$('#roundTrip').addEventListener('change', (e) => {
+  state.roundTrip = e.target.checked;
+  save();
+  markStale();
+});
+$('#startTime').addEventListener('input', (e) => {
+  state.startTime = e.target.value;
+  save();
+  markStale();
+});
 $('#serviceMin').addEventListener('input', (e) => {
   const v = Number(e.target.value);
   state.serviceMin = Number.isFinite(v) && v >= 0 ? v : 0;
@@ -335,26 +517,29 @@ function fit(latlngs) {
   else map.fitBounds(L.latLngBounds(latlngs), { padding: [40, 40] });
 }
 
-/** Unordered markers for stops that have been located but not yet optimized. */
+function popupHtml(title, lines, stop) {
+  const tags = stop.tags.length ? `<div class="popup-tags">${tagChips(stop.tags)}</div>` : '';
+  return `<strong>${escapeHtml(title)}</strong>${lines.map((l) => `<br>${l}`).join('')}${tags}<small>${escapeHtml(stop.geo.label)}</small>`;
+}
+
+/** Markers for stops that have been located but not yet optimized, labelled like their rows. */
 function drawPendingMarkers() {
   if (!map) return;
   clearMap();
   const pts = [];
-  const all = hasEndAddress() ? [...state.stops, state.endStop] : state.stops;
-  all.forEach((s, i) => {
+  const labels = rowLabels();
+  state.stops.forEach((s, i) => {
     if (!s.geo) return;
-    const role = roleOf(s);
-    const label = role === 'start' ? 'S' : role === 'end' ? 'E' : letter(i);
-    const cls = role === 'mid' ? 'pending' : role;
-    L.marker([s.geo.lat, s.geo.lon], { icon: numberedIcon(label, cls) })
-      .bindPopup(`<strong>${escapeHtml(s.text)}</strong><br><small>${escapeHtml(s.geo.label)}</small>`)
+    const { label } = labels[i];
+    L.marker([s.geo.lat, s.geo.lon], { icon: numberedIcon(label, s.pinned ? 'pinned' : 'pending') })
+      .bindPopup(popupHtml(s.text, [], s))
       .addTo(markerLayer);
     pts.push([s.geo.lat, s.geo.lon]);
   });
   fit(pts);
 }
 
-function drawRoute(res) {
+function drawRoute(res, { fit: refit = true } = {}) {
   if (!map) return;
   clearMap();
   const walking = res.mode === 'walking';
@@ -366,33 +551,32 @@ function drawRoute(res) {
     lineCap: 'round',
   }).addTo(routeLayer);
 
-  const seen = new Set();
   res.sim.stops.forEach((st, k) => {
-    if (seen.has(st.index)) return; // round trip: don't redraw the start
-    seen.add(st.index);
+    if (st.isReturn) return; // round trip: the first stop is already drawn
     const stop = res.stops[st.index];
     const { label, cls } = seqLabel(res, k);
-    const when = k === 0 ? `Leave ${fmtClock(res.clock(0))}` : `Arrive ${fmtClock(res.clock(st.arrival))}`;
+    const when = `${k === 0 ? 'Start' : 'Arrive'} ${fmtClock(res.clock(st.arrival))}`;
     L.marker([stop.geo.lat, stop.geo.lon], { icon: numberedIcon(label, cls), zIndexOffset: 1000 - k })
-      .bindPopup(`<strong>${escapeHtml(label)}. ${escapeHtml(stop.text)}</strong><br>${when}<br><small>${escapeHtml(stop.geo.label)}</small>`)
+      .bindPopup(popupHtml(`${label}. ${stop.text}`, [when], stop))
       .addTo(markerLayer);
   });
-  fit(res.route.latlngs.length ? res.route.latlngs : res.stops.map((s) => [s.geo.lat, s.geo.lon]));
+  if (refit) fit(res.route.latlngs.length ? res.route.latlngs : res.stops.map((s) => [s.geo.lat, s.geo.lon]));
 }
 
+/** Route positions are numbered from 1; the first stop is green and, unless it's a round trip, the last is red. */
 function seqLabel(res, k) {
-  const last = res.sim.stops.length - 1;
-  if (k === 0 || (k === last && res.end === 0)) return { label: 'S', cls: 'start' };
-  if (k === last && res.end !== null) return { label: 'E', cls: 'end' };
-  return { label: String(k), cls: '' };
+  const st = res.sim.stops[k];
+  if (k === 0 || st.isReturn) return { label: '1', cls: 'start' };
+  if (k === res.order.length - 1 && !res.roundTrip) return { label: String(k + 1), cls: 'end' };
+  return { label: String(k + 1), cls: '' };
 }
 
 // ---------- optimize ----------
 
-function departureFor(startStop) {
+function departureTime() {
   const now = new Date();
-  if (!startStop.time) return now;
-  const [h, m] = startStop.time.split(':').map(Number);
+  if (!state.startTime) return now;
+  const [h, m] = state.startTime.split(':').map(Number);
   const d = new Date(now);
   d.setHours(h, m, 0, 0);
   return d;
@@ -414,22 +598,16 @@ function minutesAt(stop) {
 }
 
 const nextFrame = () => new Promise((r) => setTimeout(r, 0));
+const hhmm = (d) => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 
 /**
  * Plan the route. With `sharedOrder` (from a share link) the given visiting order is
  * used as-is instead of optimizing; travel times are still fetched fresh.
  */
 async function run({ sharedOrder = null } = {}) {
-  if (hasEndAddress() && !state.endStop.text.trim()) {
-    setStatus('Enter the final destination, or set Finish to “Anywhere”.', true);
-    rowFor(state.endStop)?.querySelector('.addr').focus();
-    return;
-  }
-  // The final destination, when there is one, is always the last point.
   const stops = state.stops.filter((s) => s.text.trim());
-  if (hasEndAddress()) stops.push(state.endStop);
   if (stops.length < 2) {
-    setStatus(hasEndAddress() ? 'Add a starting address.' : 'Add at least two addresses.', true);
+    setStatus('Add at least two addresses.', true);
     return;
   }
   if (stops.length > MAX_STOPS) {
@@ -464,40 +642,40 @@ async function run({ sharedOrder = null } = {}) {
     const { durations, distances } = await fetchMatrix(stops.map((s) => s.geo), state.mode);
     const unreachable = stops.filter((s, i) => i > 0 && (!Number.isFinite(durations[0][i]) || !Number.isFinite(durations[i][0])));
     if (unreachable.length) {
-      throw new Error(`No ${state.mode} route to: ${unreachable.map((s) => s.text).join('; ')}`);
+      throw new Error(`No ${state.mode} route between “${stops[0].text}” and: ${unreachable.map((s) => s.text).join('; ')}`);
     }
 
-    // 3. Optimize.
+    // 3. Optimize. A pinned stop keeps its place among the filled rows.
     setStatus('Finding the best order…');
     await nextFrame();
-    const depart = departureFor(stops[0]);
-    const end = state.endMode === 'start' ? 0 : hasEndAddress() ? n - 1 : null;
+    const depart = departureTime();
+    const pinned = stops.map((s) => s.pinned);
     const ctx = {
       dur: durations,
-      start: 0,
-      end,
-      targets: stops.map((s, i) => (i === 0 ? null : targetSeconds(s, depart))),
-      service: stops.map((s, i) => (i === 0 ? 0 : minutesAt(s) * 60)),
+      pins: stops.map((s, i) => (s.pinned ? i : null)),
+      roundTrip: state.roundTrip,
+      targets: stops.map((s) => targetSeconds(s, depart)),
+      service: stops.map((s) => minutesAt(s) * 60),
     };
-    const useShared = sharedOrder && isValidOrder(sharedOrder, n, state.endMode);
+    const useShared = sharedOrder && isValidOrder(sharedOrder, pinned);
     const result = useShared
       ? { order: sharedOrder, exact: null }
       : optimizeRoute(ctx, { timeBudgetMs: n > 30 ? 2500 : 1500 });
     const sim = simulate(ctx, result.order, distances);
-    const entered = [...Array(n).keys()];
-    if (end === 0) entered.push(0);
-    const baseline = simulate(ctx, entered, distances);
+    const baseline = simulate(ctx, [...Array(n).keys()], distances);
 
     // 4. Road geometry for the map.
     setStatus('Drawing the route…');
-    const route = await fetchRoute(result.order.map((i) => stops[i].geo), state.mode);
+    const path = state.roundTrip ? [...result.order, result.order[0]] : result.order;
+    const route = await fetchRoute(path.map((i) => stops[i].geo), state.mode);
 
     lastResult = {
       mode: state.mode,
+      roundTrip: state.roundTrip,
       stops,
-      end,
       order: result.order,
       exact: result.exact,
+      free: pinned.filter((p) => !p).length,
       sim,
       baseline,
       route,
@@ -506,15 +684,16 @@ async function run({ sharedOrder = null } = {}) {
       targetsBeforeDeparture: ctx.targets.some((t) => t != null && t < 0),
       shared: !!useShared,
       // snapshot for share links, taken now so later edits don't leak into the link
-      share: buildPayload({
+      // (tags are read when sharing: they don't change the route)
+      share: {
         mode: state.mode,
-        endMode: state.endMode,
+        roundTrip: state.roundTrip,
+        startTime: hhmm(depart),
         defaultMinutes: state.serviceMin,
-        departure: `${String(depart.getHours()).padStart(2, '0')}:${String(depart.getMinutes()).padStart(2, '0')}`,
         // blank minutes stay blank (= default); anything else is stored as the value actually used
-        stops: stops.map((s) => ({ text: s.text.trim(), time: s.time, dwell: String(s.dwell ?? '').trim() === '' ? '' : String(minutesAt(s)), geo: s.geo })),
+        stops: stops.map((s) => ({ text: s.text.trim(), time: s.time, dwell: String(s.dwell ?? '').trim() === '' ? '' : String(minutesAt(s)), pinned: s.pinned, geo: s.geo })),
         order: result.order,
-      }),
+      },
     };
     stale = false;
     $('#sharePanel').hidden = true;
@@ -530,7 +709,7 @@ async function run({ sharedOrder = null } = {}) {
   }
 }
 
-optimizeBtn.addEventListener('click', run);
+optimizeBtn.addEventListener('click', () => run());
 
 // ---------- results ----------
 
@@ -544,13 +723,13 @@ function renderResults(res) {
   const parts = [
     tile('Travel time', fmtDuration(sim.travel)),
     tile('Distance', fmtDistance(sim.distance)),
-    tile('Leave', fmtClock(res.depart)),
-    tile(res.end === 0 ? 'Back at start' : 'Done', `${fmtClock(res.clock(totalSpan))}<small style="font-weight:400;color:var(--muted)"> · ${fmtDuration(totalSpan)}</small>`),
+    tile('Start', fmtClock(res.depart)),
+    tile(res.roundTrip ? 'Back at start' : 'Done', `${fmtClock(res.clock(totalSpan))}<small style="font-weight:400;color:var(--muted)"> · ${fmtDuration(totalSpan)}</small>`),
   ];
 
   // How much better than the order the user typed? (Not meaningful for a route someone shared.)
   const min = (s) => Math.round(s / 60);
-  if (res.shared) {
+  if (res.shared || res.free < 2) {
     // nothing to compare against
   } else if (sim.late < baseline.late - 30) {
     parts.push(`<div class="note good">Cuts lateness by ${fmtDuration(baseline.late - sim.late)} compared with the order you entered.</div>`);
@@ -565,18 +744,21 @@ function renderResults(res) {
     parts.push(`<div class="note bad">Can't make every time: ${sim.lateStops} stop${sim.lateStops > 1 ? 's' : ''} late (${fmtDuration(sim.late)} total). This order keeps lateness as low as possible.</div>`);
   }
   if (res.targetsBeforeDeparture) {
-    parts.push(`<div class="note warn">Some times are earlier than your departure (${fmtClock(res.depart)}). Times are for today.</div>`);
+    parts.push(`<div class="note warn">Some times are earlier than the start time (${fmtClock(res.depart)}). Times are for today.</div>`);
   }
   if (sim.wait >= 60) {
     parts.push(`<div class="note warn">Includes ${fmtDuration(sim.wait)} waiting for timed stops.</div>`);
   }
+  const pinnedCount = res.stops.length - res.free;
   parts.push(
     `<div class="note" style="color:var(--muted);padding:0 2px">${
       res.shared
         ? 'This route was shared with you. Travel times were refreshed; press “Find best route” to re-optimize.'
-        : res.exact
-        ? 'Best possible order: every order was checked.'
-        : `Near-optimal order: ${res.stops.length} stops are too many to check every order, so a search heuristic was used.`
+        : res.free < 2
+        ? 'Every stop is pinned, so this is the order you set.'
+        : `${res.exact ? 'Best possible order: every order was checked.' : `Near-optimal order: with ${res.free} unpinned stops, checking every order would take too long, so a search heuristic was used.`}${
+            pinnedCount ? ` ${pinnedCount} pinned stop${pinnedCount > 1 ? 's' : ''} kept in place.` : ''
+          }`
     }</div>`,
   );
   $('#summary').innerHTML = parts.join('');
@@ -587,10 +769,10 @@ function renderResults(res) {
     const { label, cls } = seqLabel(res, k);
     if (k > 0) items.push(`<li class="it-leg">${res.mode === 'walking' ? '🚶' : '🚗'} ${fmtDuration(st.legDuration)} · ${fmtDistance(st.legDistance)}</li>`);
     const sub = [];
-    if (k === 0) {
-      sub.push(`Leave ${fmtClock(res.depart)}`);
+    if (st.isReturn) {
+      sub.push(`Back ${fmtClock(res.clock(st.arrival))}`);
     } else {
-      sub.push(`Arrive ${fmtClock(res.clock(st.arrival))}`);
+      sub.push(`${k === 0 ? 'Start' : 'Arrive'} ${fmtClock(res.clock(st.arrival))}`);
       if (st.target != null) {
         sub.push(
           st.late > 0
@@ -603,11 +785,13 @@ function renderResults(res) {
       const isLast = k === sim.stops.length - 1;
       if (!isLast && (st.wait >= 60 || st.stay >= 60)) sub.push(`Leave ${fmtClock(res.clock(st.depart))}`);
     }
+    const pin = stop.pinned && !st.isReturn ? ' <span class="pin-mark" title="Pinned to this position">📌</span>' : '';
+    const tags = stop.tags.length && !st.isReturn ? `<div class="it-tags">${tagChips(stop.tags)}</div>` : '';
     items.push(
       `<li class="it-stop ${cls === 'start' ? 'is-start' : cls === 'end' ? 'is-end' : ''}">
         <span class="badge">${label}</span>
-        <div><div class="it-name" title="${escapeHtml(stop.geo.label)}">${escapeHtml(stop.text)}</div>
-        <div class="it-sub">${sub.join(' ')}</div></div>
+        <div><div class="it-name" title="${escapeHtml(stop.geo.label)}">${escapeHtml(stop.text)}${pin}</div>
+        ${tags}<div class="it-sub">${sub.join(' ')}</div></div>
       </li>`,
     );
   });
@@ -615,7 +799,8 @@ function renderResults(res) {
 
   // Google Maps accepts at most 9 waypoints between origin and destination.
   const gm = $('#gmaps');
-  const coords = res.order.map((i) => `${res.stops[i].geo.lat.toFixed(6)},${res.stops[i].geo.lon.toFixed(6)}`);
+  const path = res.roundTrip ? [...res.order, res.order[0]] : res.order;
+  const coords = path.map((i) => `${res.stops[i].geo.lat.toFixed(6)},${res.stops[i].geo.lon.toFixed(6)}`);
   if (coords.length <= 11) {
     const params = new URLSearchParams({
       api: '1',
@@ -636,17 +821,20 @@ function renderResults(res) {
 $('#copyRoute').addEventListener('click', async () => {
   const res = lastResult;
   if (!res) return;
-  const lines = [`Route (${res.mode}), leaving ${fmtClock(res.depart)}`];
+  const lines = [`Route (${res.mode}${res.roundTrip ? ', round trip' : ''}), starting ${fmtClock(res.depart)}`];
   res.sim.stops.forEach((st, k) => {
     const { label } = seqLabel(res, k);
     const stop = res.stops[st.index];
-    let line = `${label}. ${stop.text}`;
-    if (k > 0) {
-      const extras = [];
-      if (st.late > 0) extras.push(`${fmtDuration(st.late)} late`);
-      if (st.stay >= 60) extras.push(`stay ${fmtDuration(st.stay)}`);
-      line += ` (arrive ${fmtClock(res.clock(st.arrival))}${extras.length ? `, ${extras.join(', ')}` : ''})`;
+    if (st.isReturn) {
+      lines.push(`Back to ${label}. ${stop.text} (${fmtClock(res.clock(st.arrival))})`);
+      return;
     }
+    let line = `${label}. ${stop.text}`;
+    if (stop.tags.length) line += ` [${stop.tags.join(', ')}]`;
+    const extras = [];
+    if (st.late > 0) extras.push(`${fmtDuration(st.late)} late`);
+    if (st.stay >= 60) extras.push(`stay ${fmtDuration(st.stay)}`);
+    line += ` (${k === 0 ? 'start' : 'arrive'} ${fmtClock(res.clock(st.arrival))}${extras.length ? `, ${extras.join(', ')}` : ''})`;
     lines.push(line);
   });
   lines.push(`Total: ${fmtDuration(res.sim.travel)} travel, ${fmtDistance(res.sim.distance)}`);
@@ -661,8 +849,10 @@ $('#copyRoute').addEventListener('click', async () => {
 // ---------- share links ----------
 
 $('#shareRoute').addEventListener('click', async () => {
-  if (!lastResult) return;
-  const url = `${location.origin}${location.pathname}#r=${await encodeShare(lastResult.share)}`;
+  const res = lastResult;
+  if (!res) return;
+  const payload = buildPayload({ ...res.share, stops: res.share.stops.map((s, i) => ({ ...s, tags: res.stops[i].tags })) });
+  const url = `${location.origin}${location.pathname}#r=${await encodeShare(payload)}`;
   const field = $('#shareLink');
   field.value = url;
   $('#sharePanel').hidden = false;
@@ -689,20 +879,18 @@ async function openSharedLink() {
     setStatus(`Couldn't open the shared route: ${err.message}.`, true);
     return false;
   }
-  const mine = [...state.stops, state.endStop].filter((s) => s.text.trim()).map((s) => s.text.trim());
+  const mine = state.stops.filter((s) => s.text.trim()).map((s) => s.text.trim());
   const theirs = shared.stops.map((s) => s.text);
   const same = mine.length === theirs.length && mine.every((t, i) => t === theirs[i]);
   if (mine.length && !same && !confirm('Open the shared route? It will replace the stops you have now.')) {
     setStatus('Shared route not opened.');
     return false;
   }
-  const toStop = (s) => ({ ...newStop(s.text, s.geo), time: s.time, dwell: s.dwell });
-  const stops = shared.stops.map(toStop);
   state.mode = shared.mode;
-  state.endMode = shared.endMode;
+  state.roundTrip = shared.roundTrip;
+  state.startTime = shared.startTime;
   state.serviceMin = shared.defaultMinutes;
-  state.endStop = shared.endMode === 'address' ? stops.pop() : newStop();
-  state.stops = stops;
+  state.stops = shared.stops.map((s) => ({ ...newStop(s.text, s.geo), time: s.time, dwell: s.dwell, pinned: s.pinned, tags: cleanTags(s.tags) }));
   save();
   renderSettings();
   renderStops();
